@@ -1,4 +1,25 @@
-# THIS REPOSITORY HAS BEEN ARCHIVED. See https://github.com/p-e-w/heretic/issues/601 for more information.
+# ModelLens AI
+
+**Local language-model quality evaluation and research toolkit.**
+
+Maintained by [Samer Tallauze](https://samertall.com). ModelLens AI is an independently maintained derivative of [Heretic](https://github.com/p-e-w/heretic) by Philipp Emanuel Weidmann and contributors. This is not an official upstream release.
+
+## ModelLens additions (2026-12-03)
+
+- Dependency-free offline response-quality reporting for JSONL evaluation datasets.
+- Per-response word counts, repeated-sentence indicators, and optional exact-match evaluation against reference answers.
+- Machine-readable reports for comparing model outputs across experiments.
+- Unit tests for the new evaluation module.
+
+See [ModelLens evaluation guide](docs/modellens-evaluation.md). The evaluation tool does not load models, modify weights, or change safety settings. Existing upstream functionality and historical documentation are retained below for provenance. Use models only with appropriate authorization and evaluate safety and task quality before deployment.
+
+The original AGPL-3.0-or-later license and upstream copyright notices remain in effect. See [LICENSE](LICENSE) and [NOTICE.md](NOTICE.md). Package and CLI identifiers remain compatible with the upstream project; no new package has been published.
+
+---
+
+## Upstream documentation (Heretic)
+
+**Upstream status:** The original Heretic repository has been archived. See the [upstream announcement](https://github.com/p-e-w/heretic/issues/601).
 
 <div align="center">
 
