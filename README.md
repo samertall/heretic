@@ -9,7 +9,19 @@ Maintained by [Samer Tallauze](https://samertall.com). ModelLens AI is an indepe
 - Dependency-free offline response-quality reporting for JSONL evaluation datasets.
 - Per-response word counts, repeated-sentence indicators, and optional exact-match evaluation against reference answers.
 - Machine-readable reports for comparing model outputs across experiments.
-- Unit tests for the new evaluation module.
+- Paired experiment comparisons with aligned case IDs and reference-outcome counts.
+- Streaming aggregate reports and atomic JSON output.
+- Dedicated regression and CLI integration tests and CI.
+
+Quick start (Python 3.10+, no extra dependencies):
+
+```sh
+python scripts/modellens_eval.py examples/quality-sample.jsonl --aggregate-only
+python scripts/modellens_eval.py examples/baseline.jsonl --candidate examples/candidate.jsonl
+python -m unittest discover -s tests -p 'test_modellens*.py' -v
+```
+
+[Contributing](CONTRIBUTING.md) | [Security policy](SECURITY.md) | [Changelog](CHANGELOG.md)
 
 See [ModelLens evaluation guide](docs/modellens-evaluation.md). The evaluation tool does not load models, modify weights, or change safety settings. Existing upstream functionality and historical documentation are retained below for provenance. Use models only with appropriate authorization and evaluate safety and task quality before deployment.
 

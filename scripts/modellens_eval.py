@@ -1,18 +1,34 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
-"""Offline descriptive quality metrics for recorded model responses."""
+"""Stream offline response quality metrics and compare paired experiments."""
+
+from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import re
+import tempfile
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
+from itertools import zip_longest
 from pathlib import Path
-from typing import Any
+from typing import TypedDict
+
+
+class ResponseMetrics(TypedDict):
+    word_count: int
+    empty: bool
+    repeated_sentences: int
+    exact_match: bool | None
 
 
 def normalize(value: str) -> str:
+    """Normalize case and whitespace without changing punctuation."""
     return " ".join(value.casefold().split())
 
 
-def evaluate(row: dict[str, Any]) -> dict[str, Any]:
+def evaluate(row: Mapping[str, object]) -> ResponseMetrics:
     response = row.get("response")
     reference = row.get("reference")
     if not isinstance(response, str):
@@ -36,51 +52,164 @@ def evaluate(row: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def report(rows: list[dict[str, Any]]) -> dict[str, Any]:
-    if not rows:
-        raise ValueError("dataset must contain at least one response")
-    results = [evaluate(row) for row in rows]
-    matches = [r["exact_match"] for r in results if r["exact_match"] is not None]
+@dataclass
+class Accumulator:
+    """Maintain aggregate counts without retaining response text."""
+
+    count: int = 0
+    words: int = 0
+    empty: int = 0
+    repeated: int = 0
+    references: int = 0
+    matches: int = 0
+
+    def add(self, result: ResponseMetrics) -> None:
+        self.count += 1
+        self.words += result["word_count"]
+        self.empty += int(result["empty"])
+        self.repeated += result["repeated_sentences"]
+        match = result["exact_match"]
+        if match is not None:
+            self.references += 1
+            self.matches += int(match)
+
+    def summary(self) -> dict[str, int | float | None]:
+        if not self.count:
+            raise ValueError("dataset must contain at least one response")
+        return {
+            "count": self.count,
+            "mean_words": self.words / self.count,
+            "empty_count": self.empty,
+            "repeated_sentence_count": self.repeated,
+            "reference_count": self.references,
+            "exact_match_rate": (
+                self.matches / self.references if self.references else None
+            ),
+        }
+
+
+def report(
+    rows: Iterable[Mapping[str, object]], *, aggregate_only: bool = False
+) -> dict[str, object]:
+    accumulator = Accumulator()
+    results: list[ResponseMetrics] = []
+    for row in rows:
+        result = evaluate(row)
+        accumulator.add(result)
+        if not aggregate_only:
+            results.append(result)
+    output: dict[str, object] = dict(accumulator.summary())
+    output["schema_version"] = 1
+    if not aggregate_only:
+        output["responses"] = results
+    return output
+
+
+def load_rows(path: Path) -> Iterator[dict[str, object]]:
+    """Read JSONL one record at a time and report malformed line numbers."""
+    with path.open(encoding="utf-8") as stream:
+        for number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+                if not isinstance(row, dict):
+                    raise ValueError("expected a JSON object")
+                evaluate(row)
+            except ValueError as exc:
+                raise ValueError(f"{path.name}: line {number}: {exc}") from exc
+            yield row
+
+
+def compare(
+    baseline: Iterable[Mapping[str, object]],
+    candidate: Iterable[Mapping[str, object]],
+) -> dict[str, object]:
+    """Compare ordered records with matching case identifiers and references."""
+    before, after = Accumulator(), Accumulator()
+    improved = regressed = unchanged = 0
+    identity = hashlib.sha256()
+    for index, (left, right) in enumerate(zip_longest(baseline, candidate), 1):
+        if left is None or right is None:
+            raise ValueError("datasets have different record counts")
+        case_id = left.get("id")
+        if not isinstance(case_id, str) or not case_id.strip():
+            raise ValueError(f"pair {index}: a nonempty string id is required")
+        if case_id != right.get("id"):
+            raise ValueError(f"pair {index}: ids differ")
+        if left.get("reference") != right.get("reference"):
+            raise ValueError(f"pair {index}: references differ")
+        identity.update(json.dumps(case_id, ensure_ascii=True).encode())
+        identity.update(b"\n")
+        old, new = evaluate(left), evaluate(right)
+        before.add(old)
+        after.add(new)
+        if old["exact_match"] is not None and new["exact_match"] is not None:
+            change = int(new["exact_match"]) - int(old["exact_match"])
+            improved += int(change > 0)
+            regressed += int(change < 0)
+            unchanged += int(change == 0)
+    baseline_summary, candidate_summary = before.summary(), after.summary()
     return {
-        "count": len(results),
-        "mean_words": sum(r["word_count"] for r in results) / len(results),
-        "empty_count": sum(r["empty"] for r in results),
-        "repeated_sentence_count": sum(r["repeated_sentences"] for r in results),
-        "reference_count": len(matches),
-        "exact_match_rate": sum(matches) / len(matches) if matches else None,
-        "responses": results,
+        "schema_version": 1,
+        "pair_count": before.count,
+        "ordered_case_id_sha256": identity.hexdigest(),
+        "baseline": baseline_summary,
+        "candidate": candidate_summary,
+        "reference_outcomes": {
+            "improved": improved,
+            "regressed": regressed,
+            "unchanged": unchanged,
+            "unscored": before.count - before.references,
+        },
     }
 
 
-def load_rows(path: Path) -> list[dict[str, Any]]:
-    rows = []
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-            if not isinstance(row, dict):
-                raise ValueError("expected a JSON object")
-            evaluate(row)
-        except ValueError as exc:
-            raise ValueError(f"line {number}: {exc}") from exc
-        rows.append(row)
-    return rows
+def write_report(path: Path, data: str) -> None:
+    """Replace output atomically; never leave a partially written report."""
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", type=Path)
+    parser.add_argument("--candidate", type=Path, help="compare paired JSONL records")
+    parser.add_argument("--aggregate-only", action="store_true")
     parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     try:
-        if args.output and args.output.resolve() == args.dataset.resolve():
-            raise ValueError("output must differ from the input dataset")
-        result = json.dumps(report(load_rows(args.dataset)), indent=2) + "\n"
+        if args.candidate and args.aggregate_only:
+            raise ValueError("--candidate already produces aggregate results")
+        inputs = [args.dataset]
+        if args.candidate:
+            inputs.append(args.candidate)
         if args.output:
-            args.output.write_text(result, encoding="utf-8")
+            for path in inputs:
+                same_path = args.output.resolve() == path.resolve()
+                same_inode = args.output.exists() and args.output.samefile(path)
+                if same_path or same_inode:
+                    raise ValueError("output must differ from all input datasets")
+        if args.candidate:
+            result = compare(load_rows(args.dataset), load_rows(args.candidate))
         else:
-            print(result, end="")
+            result = report(load_rows(args.dataset), aggregate_only=args.aggregate_only)
+        serialized = json.dumps(result, indent=2, allow_nan=False) + "\n"
+        if args.output:
+            write_report(args.output, serialized)
+        else:
+            print(serialized, end="")
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
 
