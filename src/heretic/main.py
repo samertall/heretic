@@ -82,6 +82,7 @@ from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
+from .analytics import capture_event, get_posthog_client, log_event
 from .config import (
     DatasetSpecification,
     ExportStrategy,
@@ -641,6 +642,7 @@ def run():
         print("* Evaluating...")
         for name, score in evaluator.get_scores():
             print(f"  * [bold]{name}:[/] [green]{score.rich_display}[/]")
+        capture_event("model_evaluated", {"quantization": settings.quantization.value})
         return
 
     if not reproduction_mode and not evaluator.get_objective_names():
@@ -761,6 +763,20 @@ def run():
             print()
             print("Resuming existing study.")
 
+        capture_event(
+            "optimization_started",
+            {
+                "n_trials": settings.n_trials,
+                "resumed": start_index > 0,
+                "quantization": settings.quantization.value,
+            },
+        )
+        log_event(
+            "Optimization started",
+            n_trials=settings.n_trials,
+            resumed=start_index > 0,
+        )
+
         try:
             study.optimize(
                 objective_wrapper,
@@ -774,6 +790,20 @@ def run():
 
         if len(study.trials) == settings.n_trials:
             study.set_user_attr("finished", True)
+
+        capture_event(
+            "optimization_finished",
+            {
+                "n_trials_requested": settings.n_trials,
+                "n_trials_run": len(study.trials),
+                "completed_all_trials": len(study.trials) == settings.n_trials,
+            },
+        )
+        log_event(
+            "Optimization finished",
+            n_trials_run=len(study.trials),
+            completed_all_trials=len(study.trials) == settings.n_trials,
+        )
 
     trial_loop_active = True
 
@@ -912,6 +942,10 @@ def run():
                     if n_additional_trials == 0:
                         continue
 
+                    capture_event(
+                        "additional_trials_started",
+                        {"n_additional_trials": n_additional_trials},
+                    )
                     settings.n_trials = len(study.trials) + n_additional_trials
                     write_plugin_settings_to_config()
                     study.set_user_attr("settings", settings.model_dump_json())
@@ -1089,6 +1123,13 @@ def run():
                                     model.processor.save_pretrained(save_directory)
 
                             print(f"Model saved to [bold]{save_directory}[/].")
+                            capture_event(
+                                "model_saved",
+                                {
+                                    "export_strategy": strategy.value,
+                                    "reproduction_mode": reproduction_mode,
+                                },
+                            )
 
                             if reproduction_mode:
                                 print("Verifying hashes of weight files...")
@@ -1349,6 +1390,21 @@ def run():
                                     settings.export_strategy = current_export_strategy
 
                             print(f"Model uploaded to [bold]{repo_id}[/].")
+                            capture_event(
+                                "model_uploaded",
+                                {
+                                    "export_strategy": strategy.value,
+                                    "private": private,
+                                    "reproducibility_information": reproducibility_information,
+                                    "is_reproducible": is_reproducible,
+                                    "reproduction_mode": reproduction_mode,
+                                },
+                            )
+                            log_event(
+                                "Model uploaded",
+                                export_strategy=strategy.value,
+                                private=private,
+                            )
 
                             if reproduction_mode:
                                 print("Verifying hashes of weight files...")
@@ -1409,6 +1465,8 @@ def run():
                             print(
                                 "[cyan]Press Ctrl+C at any time to return to the menu.[/]"
                             )
+
+                            capture_event("chat_session_started")
 
                             chat = [
                                 {"role": "system", "content": settings.system_prompt},
@@ -1541,8 +1599,20 @@ def run():
                             # if there actually are some.
                             if table.rows:
                                 print(table)
+                                capture_event(
+                                    "benchmark_completed",
+                                    {
+                                        "n_benchmarks": len(benchmarks),
+                                        "compared_original_model": benchmark_original_model,
+                                    },
+                                )
 
                 except Exception as error:
+                    # This menu loop swallows errors, so the global exception hook never sees them.
+                    posthog_client = get_posthog_client()
+                    if posthog_client:
+                        posthog_client.capture_exception(error)
+
                     formatted = format_exception(error)
                     if "\n" in formatted:
                         print(f"[red]Error:\n{formatted}[/]")
@@ -1552,6 +1622,10 @@ def run():
 
 def main():
     rich.traceback.install()
+
+    # Initialize PostHog once at startup; later code reaches the same client
+    # through get_posthog_client().
+    get_posthog_client()
 
     try:
         run()
